@@ -672,6 +672,7 @@ pub struct Player {
     pub teleport_id_count: AtomicI32,
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
+    pub is_changing_dimension: AtomicBool,
     /// The coordinates of the chunk section the player is currently watching.
     pub watched_section: AtomicCell<Cylindrical>,
     /// The last time the player performed an action (for idle timeout).
@@ -978,6 +979,7 @@ impl Player {
             gameprofile,
             client,
             awaiting_teleport: Mutex::new(None),
+            is_changing_dimension: AtomicBool::new(false),
             breath_manager: BreathManager::default(),
             // TODO: Load this from previous instance
             hunger_manager: HungerManager::default(),
@@ -5157,6 +5159,7 @@ impl Player {
                 let Some(player) = current_world.remove_player(self, false).await else {
                     return;
                 };
+                self.is_changing_dimension.store(true, Ordering::Relaxed);
                new_world.players.rcu(|current_list| {
                     let mut new_list = (**current_list).clone();
                     new_list.push(player.clone());
@@ -5327,6 +5330,7 @@ impl Player {
                     .awaiting_teleport
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                self.is_changing_dimension.store(false, Ordering::Relaxed);
             }
         }
     }

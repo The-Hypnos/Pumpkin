@@ -14,6 +14,7 @@ impl JavaClient {
                     player.get_entity().set_pos(position);
                     *awaiting_teleport = None;
                     drop(awaiting_teleport);
+                    player.is_changing_dimension.store(false, Ordering::Relaxed);
                     // Vanilla `handleAcceptTeleportPacket` -> `getChunkSource().move(player)`.
                     // Without it the view only follows the next client move, which never comes
                     // while the client stands in chunks it does not have.

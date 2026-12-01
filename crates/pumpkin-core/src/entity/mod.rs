@@ -3748,7 +3748,11 @@ impl Entity {
     }
 
     fn tick_portal(&self, caller: &dyn EntityBase) {
-        if self.portal_cooldown.load(Ordering::Relaxed) > 0 {
+        if self.portal_cooldown.load(Ordering::Relaxed) > 0
+            && !caller
+                .get_player()
+                .is_some_and(|player| player.is_changing_dimension.load(Ordering::Relaxed))
+        {
             self.portal_cooldown.fetch_sub(1, Ordering::Relaxed);
         }
         let Ok(mut manager_guard) = self.portal_manager.try_lock() else {
