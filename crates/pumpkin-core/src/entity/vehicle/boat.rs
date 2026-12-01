@@ -120,6 +120,10 @@ impl EntityBase for BoatEntity {
         super::DEFAULT_GRAVITY
     }
 
+    fn get_dimension_changing_delay(&self) -> u32 {
+        10
+    }
+
     fn passenger_attachment_point(
         &self,
         passenger: &dyn EntityBase,

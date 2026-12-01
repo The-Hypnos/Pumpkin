@@ -1,6 +1,7 @@
 use crate::block::PathComputationType;
 use crate::entity::EntityBase;
 use crate::entity::mob::spawn::finalize_spawn;
+use crate::entity::player::Player;
 use crate::entity::r#type::{check_spawn_rules, from_type};
 use crate::world::World;
 use arc_swap::ArcSwap;
@@ -33,6 +34,7 @@ use uuid::Uuid;
 const MAGIC_NUMBER: i32 = 17 * 17;
 
 pub(crate) const SPAWN_DISTANCE_CHUNK: u8 = 8;
+const SPAWN_DISTANCE_BLOCK: f64 = 128.0;
 
 pub struct MobCounts([AtomicI32; 8]);
 
@@ -152,6 +154,12 @@ impl LocalMobCapCalculator {
         dx * dx + dy * dy
     }
 
+    fn player_is_close_enough_for_spawning(chunk_pos: Vector2<i32>, player: &Player) -> bool {
+        player.gamemode.load() != GameMode::Spectator
+            && Self::calc_distance(chunk_pos, &player.position())
+                < SPAWN_DISTANCE_BLOCK * SPAWN_DISTANCE_BLOCK
+    }
+
     fn nearest_player_distance_sq(&self, world: &World, x: f64, y: f64, z: f64) -> Option<f64> {
         let mut min_dst_sq = f64::MAX;
         let mut found = false;
@@ -195,17 +203,15 @@ impl LocalMobCapCalculator {
             for p in active_players.iter() {
                 if (chunk_pos.x - p.chunk_pos.x).abs() <= 9
                     && (chunk_pos.y - p.chunk_pos.y).abs() <= 9
-                    && Self::calc_distance(chunk_pos, &p.pos) < 16384.0
+                    && Self::calc_distance(chunk_pos, &p.pos)
+                        < SPAWN_DISTANCE_BLOCK * SPAWN_DISTANCE_BLOCK
                 {
                     players.push(p.entity_id);
                 }
             }
         } else {
             for player in world.players.load().iter() {
-                if player.gamemode.load() == GameMode::Spectator {
-                    continue;
-                }
-                if Self::calc_distance(chunk_pos, &player.position()) < 16384.0 {
+                if Self::player_is_close_enough_for_spawning(chunk_pos, player) {
                     players.push(player.entity_id());
                 }
             }
@@ -1187,6 +1193,15 @@ pub fn is_valid_empty_spawn_block(
         return false;
     }
     !is_block_dangerous(entity_type, state)
+}
+
+#[must_use]
+pub(crate) fn any_player_close_enough_for_spawning(world: &World, chunk_pos: Vector2<i32>) -> bool {
+    world
+        .players
+        .load()
+        .iter()
+        .any(|player| LocalMobCapCalculator::player_is_close_enough_for_spawning(chunk_pos, player))
 }
 
 #[must_use]

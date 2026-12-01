@@ -869,6 +869,10 @@ impl Mob for EnderDragonEntity {
         &self.mob_entity
     }
 
+    fn mob_can_use_portal(&self, _ignore_passenger: bool) -> bool {
+        false
+    }
+
     fn mob_tick(&self, _caller: &dyn EntityBase) {
         self.ai_step();
     }

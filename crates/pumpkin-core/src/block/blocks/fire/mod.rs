@@ -92,7 +92,10 @@ impl FireBlockBase {
         let mut found = false;
 
         for dir in BlockDirection::all() {
-            if world.get_block(&block_pos.offset(dir.to_offset())) == &Block::OBSIDIAN {
+            if world
+                .get_block(&block_pos.offset(dir.to_offset()))
+                .has_tag(&tag::Block::MINECRAFT_NETHER_PORTAL_FRAME)
+            {
                 found = true;
                 break;
             }

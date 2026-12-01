@@ -8306,6 +8306,10 @@ impl EntityBase for Player {
         self.living_entity.get_gravity()
     }
 
+    fn get_dimension_changing_delay(&self) -> u32 {
+        10
+    }
+
     fn can_hit(&self) -> bool {
         !self.is_spectator() && !self.get_entity().is_removed()
     }

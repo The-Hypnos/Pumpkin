@@ -3176,6 +3176,12 @@ pub trait Mob: EntityBase + Send + Sync {
         1
     }
 
+    fn mob_can_use_portal(&self, ignore_passenger: bool) -> bool {
+        self.get_mob_entity()
+            .living_entity
+            .can_use_portal(ignore_passenger)
+    }
+
     fn can_push_entity(&self, _other: &dyn EntityBase) -> bool {
         true
     }
@@ -3249,6 +3255,10 @@ impl<T: Mob + Send + 'static> EntityBase for T {
 
     fn max_passengers(&self) -> usize {
         self.mob_max_passengers()
+    }
+
+    fn can_use_portal(&self, ignore_passenger: bool) -> bool {
+        self.mob_can_use_portal(ignore_passenger)
     }
 
     fn on_climbable(&self) -> bool {

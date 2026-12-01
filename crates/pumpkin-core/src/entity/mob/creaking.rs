@@ -373,6 +373,14 @@ impl CreakingEntity {
 }
 
 impl Mob for CreakingEntity {
+    fn mob_can_use_portal(&self, ignore_passenger: bool) -> bool {
+        !self.is_heart_bound()
+            && self
+                .mob_entity
+                .living_entity
+                .can_use_portal(ignore_passenger)
+    }
+
     fn mob_is_pushable(&self) -> bool {
         self.mob_entity.living_entity.is_pushable() && self.can_move()
     }

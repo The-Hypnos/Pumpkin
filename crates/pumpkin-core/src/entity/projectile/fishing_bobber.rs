@@ -265,6 +265,10 @@ impl EntityBase for FishingBobberEntity {
         true
     }
 
+    fn can_use_portal(&self, _ignore_passenger: bool) -> bool {
+        false
+    }
+
     fn get_projectile_owner(&self) -> Option<&ProjectileOwner> {
         Some(&self.owner)
     }

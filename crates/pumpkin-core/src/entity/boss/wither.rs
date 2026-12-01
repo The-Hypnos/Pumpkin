@@ -590,6 +590,10 @@ impl WitherEntity {
 }
 
 impl Mob for WitherEntity {
+    fn mob_can_use_portal(&self, _ignore_passenger: bool) -> bool {
+        false
+    }
+
     fn on_removed(&self) {
         self.remove_all_bossbar(&self.get_entity().world.load());
     }

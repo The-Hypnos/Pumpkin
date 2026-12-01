@@ -501,6 +501,10 @@ impl AbstractMinecart {
 }
 
 impl EntityBase for AbstractMinecart {
+    fn get_dimension_changing_delay(&self) -> u32 {
+        10
+    }
+
     /// Vanilla `AbstractMinecart.getDefaultGravity`.
     fn get_gravity(&self) -> f64 {
         if self.vehicle.entity.is_in_water() {

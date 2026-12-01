@@ -6,15 +6,22 @@ use pumpkin_data::{
     tag::Taggable,
 };
 use pumpkin_util::math::{
-    boundingbox::EntityDimensions, position::BlockPos, vector2::Vector2, vector3::Vector3,
+    boundingbox::{BoundingBox, EntityDimensions},
+    position::BlockPos,
+    vector2::Vector2,
+    vector3::Vector3,
 };
 use pumpkin_world::{chunk::ChunkHeightmapType, world::BlockFlags};
 use std::sync::Arc;
 
-use crate::world::World;
+use crate::{entity::EntityBase, world::World};
 
 const SEARCH_RADIUS_NETHER: i32 = 16;
 const SEARCH_RADIUS_OVERWORLD: i32 = 128;
+pub const PORTAL_CREATE_RADIUS: i32 = 16;
+const FRAME_WIDTH_END: i32 = 3;
+pub const PORTAL_CREATE_BLOCK_REACH: i32 = PORTAL_CREATE_RADIUS + FRAME_WIDTH_END - 1;
+const SAFE_TRAVEL_MAX_ENTITY_XY: f32 = 4.0;
 
 #[derive(Debug, Clone)]
 pub struct PortalSearchResult {
@@ -63,6 +70,76 @@ impl PortalSearchResult {
     }
 
     #[must_use]
+    pub fn largest_around(world: &World, center: BlockPos, axis: HorizontalAxis) -> Self {
+        let (along_limit, up_limit) = (
+            NetherPortal::MAX_WIDTH as i32,
+            NetherPortal::MAX_HEIGHT as i32,
+        );
+        let state_id = world.get_block_state_id(&center);
+        let at = |along: i32, up: i32| match axis {
+            HorizontalAxis::X => BlockPos::new(center.0.x + along, center.0.y + up, center.0.z),
+            HorizontalAxis::Z => BlockPos::new(center.0.x, center.0.y + up, center.0.z + along),
+        };
+        let reach = |along: i32, up: i32, along_step: i32, up_step: i32, limit: i32| {
+            let mut count = 0;
+            while count < limit
+                && world.get_block_state_id(&at(
+                    along + along_step * (count + 1),
+                    up + up_step * (count + 1),
+                )) == state_id
+            {
+                count += 1;
+            }
+            count
+        };
+
+        let negative = reach(0, 0, -1, 0, along_limit);
+        let positive = reach(0, 0, 1, 0, along_limit);
+        let center_index = negative as usize;
+        let mut bounds = vec![(0, 0); center_index + 1 + positive as usize];
+        bounds[center_index] = (reach(0, 0, 0, -1, up_limit), reach(0, 0, 0, 1, up_limit));
+        let center_row = bounds[center_index].0;
+
+        for i in 1..=negative {
+            let (down, up) = bounds[center_index - (i as usize - 1)];
+            bounds[center_index - i as usize] = (reach(-i, 0, 0, -1, down), reach(-i, 0, 0, 1, up));
+        }
+        for i in 1..=positive {
+            let (down, up) = bounds[center_index + i as usize - 1];
+            bounds[center_index + i as usize] = (reach(i, 0, 0, -1, down), reach(i, 0, 0, 1, up));
+        }
+
+        let (mut min_along, mut min_up, mut size_along, mut size_up) = (0, 0, 0, 0);
+        let mut columns = vec![0; bounds.len()];
+        for row in (0..=center_row).rev() {
+            for (column, &(down, up)) in columns.iter_mut().zip(&bounds) {
+                let (low, high) = (center_row - down, center_row + up);
+                *column = if (low..=high).contains(&row) {
+                    high + 1 - row
+                } else {
+                    0
+                };
+            }
+
+            let ((start, end), height) = max_rectangle_location(&columns);
+            let width = 1 + end - start;
+            if width * height > size_along * size_up {
+                min_along = start;
+                min_up = row;
+                size_along = width;
+                size_up = height;
+            }
+        }
+
+        Self {
+            lower_corner: at(min_along - center_index as i32, min_up - center_row),
+            axis,
+            width: size_along as u32,
+            height: size_up as u32,
+        }
+    }
+
+    #[must_use]
     pub fn entity_pos_in_portal(
         &self,
         entity_pos: Vector3<f64>,
@@ -72,37 +149,27 @@ impl PortalSearchResult {
         let portal_height = f64::from(self.height) - f64::from(dimensions.height);
         let lower = self.lower_corner.0;
 
-        let axis_progress = if portal_width > 0.0 {
-            let axis_coord = match self.axis {
-                HorizontalAxis::X => entity_pos.x,
-                HorizontalAxis::Z => entity_pos.z,
-            };
-            let lower_axis = match self.axis {
-                HorizontalAxis::X => f64::from(lower.x),
-                HorizontalAxis::Z => f64::from(lower.z),
-            };
-            let offset = axis_coord - (lower_axis + f64::from(dimensions.width) / 2.0);
-            (offset / portal_width).clamp(0.0, 1.0)
+        let (along, lower_along, forward, lower_forward) = match self.axis {
+            HorizontalAxis::X => (entity_pos.x, lower.x, entity_pos.z, lower.z),
+            HorizontalAxis::Z => (entity_pos.z, lower.z, entity_pos.x, lower.x),
+        };
+
+        let relative_right = if portal_width > 0.0 {
+            let start = f64::from(lower_along) + f64::from(dimensions.width) / 2.0;
+            ((along - start) / portal_width).clamp(0.0, 1.0)
         } else {
             0.5
         };
 
-        let y_progress = if portal_height > 0.0 {
-            let offset = entity_pos.y - f64::from(lower.y);
-            (offset / portal_height).clamp(0.0, 1.0)
+        let relative_up = if portal_height > 0.0 {
+            ((entity_pos.y - f64::from(lower.y)) / portal_height).clamp(0.0, 1.0)
         } else {
             0.0
         };
 
-        let perp_offset = match self.axis {
-            HorizontalAxis::X => entity_pos.z - (f64::from(lower.z) + 0.5),
-            HorizontalAxis::Z => entity_pos.x - (f64::from(lower.x) + 0.5),
-        };
-        // Clamp perpendicular offset to keep exit position within portal bounds
-        // (prevents spawning inside solid blocks next to the portal)
-        let perp_offset = perp_offset.clamp(-0.5, 0.5);
+        let relative_forward = forward - (f64::from(lower_forward) + 0.5);
 
-        Vector3::new(axis_progress, y_progress, perp_offset)
+        Vector3::new(relative_right, relative_up, relative_forward)
     }
 
     #[must_use]
@@ -111,118 +178,93 @@ impl PortalSearchResult {
         relative_pos: Vector3<f64>,
         dimensions: &EntityDimensions,
     ) -> Vector3<f64> {
-        let portal_width = f64::from(self.width) - f64::from(dimensions.width);
-        let portal_height = f64::from(self.height) - f64::from(dimensions.height);
+        let entity_width = f64::from(dimensions.width);
+        let offset_right =
+            (f64::from(self.width) - entity_width).mul_add(relative_pos.x, entity_width / 2.0);
+        let offset_up = (f64::from(self.height) - f64::from(dimensions.height)) * relative_pos.y;
+        let offset_forward = 0.5 + relative_pos.z;
         let lower = self.lower_corner.0;
-
-        let axis_offset = if portal_width > 0.0 {
-            relative_pos
-                .x
-                .mul_add(portal_width, f64::from(dimensions.width) / 2.0)
-        } else {
-            f64::from(self.width) / 2.0
-        };
-
-        let y_offset = if portal_height > 0.0 {
-            relative_pos.y * portal_height
-        } else {
-            0.0
-        };
 
         match self.axis {
             HorizontalAxis::X => Vector3::new(
-                f64::from(lower.x) + axis_offset,
-                f64::from(lower.y) + y_offset,
-                f64::from(lower.z) + 0.5 + relative_pos.z,
+                f64::from(lower.x) + offset_right,
+                f64::from(lower.y) + offset_up,
+                f64::from(lower.z) + offset_forward,
             ),
             HorizontalAxis::Z => Vector3::new(
-                f64::from(lower.x) + 0.5 + relative_pos.z,
-                f64::from(lower.y) + y_offset,
-                f64::from(lower.z) + axis_offset,
+                f64::from(lower.x) + offset_forward,
+                f64::from(lower.y) + offset_up,
+                f64::from(lower.z) + offset_right,
             ),
         }
     }
 
-    pub fn find_open_position(
-        &self,
-        world: &Arc<World>,
-        fallback: Vector3<f64>,
+    pub fn find_collision_free_position(
+        world: &World,
+        bottom_center: Vector3<f64>,
+        entity: &dyn EntityBase,
         dimensions: &EntityDimensions,
     ) -> Vector3<f64> {
-        if dimensions.width > 4.0 || dimensions.height > 4.0 {
-            return fallback;
+        if dimensions.width > SAFE_TRAVEL_MAX_ENTITY_XY
+            || dimensions.height > SAFE_TRAVEL_MAX_ENTITY_XY
+        {
+            return bottom_center;
         }
 
-        let half_height = f64::from(dimensions.height) / 2.0;
-        let check_pos = Vector3::new(fallback.x, fallback.y + half_height, fallback.z);
-
-        if Self::is_position_clear(world, check_pos, dimensions) {
-            return fallback;
-        }
-
-        let search_radius = 1.0;
-        let step = 0.5;
-
-        let mut best_pos = fallback;
-        let mut best_dist = f64::MAX;
-
-        let mut dx = -search_radius;
-        while dx <= search_radius {
-            let mut dz = -search_radius;
-            while dz <= search_radius {
-                let test_pos = Vector3::new(check_pos.x + dx, check_pos.y, check_pos.z + dz);
-                if Self::is_position_clear(world, test_pos, dimensions) {
-                    let dist = dx * dx + dz * dz;
-                    if dist < best_dist {
-                        best_dist = dist;
-                        best_pos = Vector3::new(test_pos.x, fallback.y, test_pos.z);
-                    }
-                }
-                dz += step;
-            }
-            dx += step;
-        }
-
-        best_pos
-    }
-
-    fn is_position_clear(
-        world: &Arc<World>,
-        center: Vector3<f64>,
-        dimensions: &EntityDimensions,
-    ) -> bool {
-        let half_width = f64::from(dimensions.width) / 2.0;
+        let width = f64::from(dimensions.width);
         let height = f64::from(dimensions.height);
+        let half_height = height / 2.0;
+        let center = bottom_center.add_raw(0.0, half_height, 0.0);
+        let allowed_centers = BoundingBox::of_size(center, width, 0.0, width)
+            .expand_towards(0.0, 1.0, 0.0)
+            .expand_all(1.0E-6);
+        world
+            .find_free_position(
+                entity,
+                &allowed_centers,
+                center,
+                Vector3::new(width, height, width),
+            )
+            .map_or(bottom_center, |free| free.add_raw(0.0, -half_height, 0.0))
+    }
+}
 
-        // Calculate the bounding box in block coordinates
-        let min_x = (center.x - half_width).floor() as i32;
-        let max_x = (center.x + half_width).floor() as i32;
-        let min_y = (center.y - height / 2.0).floor() as i32;
-        let max_y = (center.y + height / 2.0).floor() as i32;
-        let min_z = (center.z - half_width).floor() as i32;
-        let max_z = (center.z + half_width).floor() as i32;
+fn max_rectangle_location(columns: &[i32]) -> ((i32, i32), i32) {
+    let (mut max_start, mut max_end, mut max_height) = (0, 0, 0);
+    let mut stack = vec![0];
 
-        // Check ALL blocks that overlap with the entity bounding box
-        for x in min_x..=max_x {
-            for y in min_y..=max_y {
-                for z in min_z..=max_z {
-                    let block_pos = BlockPos(Vector3::new(x, y, z));
-                    let state = world.get_block_state(&block_pos);
-                    if state.is_solid_block() {
-                        return false;
-                    }
-                }
+    for column in 1..=columns.len() {
+        let height = columns.get(column).copied().unwrap_or(0);
+
+        while let Some(&top) = stack.last() {
+            let stack_height = columns[top];
+            if height >= stack_height {
+                stack.push(column);
+                break;
+            }
+
+            stack.pop();
+            let start = stack.last().map_or(0, |&top| top + 1);
+            if stack_height * (column - start) as i32 > max_height * (max_end - max_start) as i32 {
+                max_end = column;
+                max_start = start;
+                max_height = stack_height;
             }
         }
-        true
+
+        if stack.is_empty() {
+            stack.push(column);
+        }
     }
+
+    ((max_start as i32, max_end as i32 - 1), max_height)
 }
 
 pub struct NetherPortal {
     axis: HorizontalAxis,
     found_portal_blocks: u32,
-    negative_direction: BlockDirection,
-    lower_conor: BlockPos,
+    right_dir: BlockDirection,
+    lower_corner: BlockPos,
     width: u32,
     height: u32,
 }
@@ -232,7 +274,6 @@ impl NetherPortal {
     const MAX_WIDTH: u32 = 21;
     const MAX_HEIGHT: u32 = 21;
     const MIN_HEIGHT: u32 = 3;
-    const FRAME_BLOCK: Block = Block::OBSIDIAN;
 
     #[must_use]
     pub const fn is_valid(&self) -> bool {
@@ -247,35 +288,15 @@ impl NetherPortal {
         self.is_valid() && self.found_portal_blocks == self.width * self.height
     }
 
-    #[must_use]
-    pub const fn lower_corner(&self) -> BlockPos {
-        self.lower_conor
-    }
-
-    #[must_use]
-    pub const fn axis(&self) -> HorizontalAxis {
-        self.axis
-    }
-
-    #[must_use]
-    pub const fn width(&self) -> u32 {
-        self.width
-    }
-
-    #[must_use]
-    pub const fn height(&self) -> u32 {
-        self.height
-    }
-
     pub fn create(&self, world: &Arc<World>) {
         let mut props = NetherPortalLikeProperties::default(&Block::NETHER_PORTAL);
         props.axis = self.axis;
         let state = props.to_state_id(&Block::NETHER_PORTAL);
         let blocks = BlockPos::iterate(
-            self.lower_conor,
-            self.lower_conor
+            self.lower_corner,
+            self.lower_corner
                 .offset_dir(BlockDirection::Up.to_offset(), self.height as i32 - 1)
-                .offset_dir(self.negative_direction.to_offset(), self.width as i32 - 1),
+                .offset_dir(self.right_dir.to_offset(), self.width as i32 - 1),
         );
 
         for pos in blocks {
@@ -297,9 +318,9 @@ impl NetherPortal {
         pos: &BlockPos,
         first_axis: HorizontalAxis,
     ) -> Option<Self> {
+        let is_empty_shape = |portal: &Self| portal.is_valid() && portal.found_portal_blocks == 0;
         if let Some(portal) = Self::get_on_axis(world, pos, first_axis)
-            && portal.is_valid()
-            && portal.found_portal_blocks == 0
+            && is_empty_shape(&portal)
         {
             return Some(portal);
         }
@@ -308,203 +329,175 @@ impl NetherPortal {
         } else {
             HorizontalAxis::X
         };
-        if let Some(portal) = Self::get_on_axis(world, pos, next_axis)
-            && portal.is_valid()
-            && portal.found_portal_blocks == 0
-        {
-            return Some(portal);
-        }
-        None
+        Self::get_on_axis(world, pos, next_axis).filter(is_empty_shape)
     }
 
     pub fn get_on_axis(world: &World, pos: &BlockPos, axis: HorizontalAxis) -> Option<Self> {
-        let (block, state) = world.get_block_and_state(pos);
-        if block == &Block::NETHER_PORTAL {
-            let props = NetherPortalLikeProperties::from_state_id(state.id);
-            if props.axis != axis {
-                return None;
-            }
-        }
-        let direction = if axis == HorizontalAxis::X {
-            BlockDirection::East
+        let right_dir = if axis == HorizontalAxis::X {
+            BlockDirection::West
         } else {
             BlockDirection::South
         };
-        let cornor = Self::get_lower_cornor(world, direction, pos, axis)?;
-        let width = Self::get_width(world, &cornor, direction, axis);
-        if !(Self::MIN_WIDTH..=Self::MAX_WIDTH).contains(&width) {
+        let lower_corner = Self::calculate_bottom_left(world, right_dir, *pos)?;
+        let width = Self::calculate_width(world, lower_corner, right_dir);
+        if width == 0 {
             return None;
         }
         let mut found_portal_blocks = 0;
-        let height = Self::get_height(
+        let height = Self::calculate_height(
             world,
-            &cornor,
-            direction,
+            lower_corner,
+            right_dir,
             width,
             &mut found_portal_blocks,
-            axis,
-        )?;
+        );
         Some(Self {
             axis,
             found_portal_blocks,
-            negative_direction: direction,
-            lower_conor: cornor,
+            right_dir,
+            lower_corner,
             width,
             height,
         })
     }
 
-    fn get_lower_cornor(
+    fn calculate_bottom_left(
         world: &World,
-        direction: BlockDirection,
-        pos: &BlockPos,
-        axis: HorizontalAxis,
+        right_dir: BlockDirection,
+        mut pos: BlockPos,
     ) -> Option<BlockPos> {
-        let limit_y = pos.0.y - Self::MAX_HEIGHT as i32;
-        let mut pos = *pos;
-        while pos.0.y > limit_y {
-            let (block, state) = world.get_block_and_state(&pos.down());
-            if !Self::valid_state_inside_portal(block, state, axis) {
-                break;
-            }
+        let min_y = world.min_y.max(pos.0.y - Self::MAX_HEIGHT as i32);
+        while pos.0.y > min_y && Self::is_empty(world, &pos.down()) {
             pos = pos.down();
         }
-        let neg_dir = direction.opposite();
-        let width = (Self::get_width(world, &pos, neg_dir, axis) as i32) - 1;
-        if width < 0 {
-            return None;
-        }
-        Some(pos.offset_dir(neg_dir.to_offset(), width))
+        let left_dir = right_dir.opposite();
+        let edge = Self::distance_until_edge_above_frame(world, pos, left_dir) as i32 - 1;
+        (edge >= 0).then(|| pos.offset_dir(left_dir.to_offset(), edge))
     }
 
-    fn get_width(
+    fn calculate_width(world: &World, lower_corner: BlockPos, right_dir: BlockDirection) -> u32 {
+        let width = Self::distance_until_edge_above_frame(world, lower_corner, right_dir);
+        if (Self::MIN_WIDTH..=Self::MAX_WIDTH).contains(&width) {
+            width
+        } else {
+            0
+        }
+    }
+
+    fn distance_until_edge_above_frame(
         world: &World,
-        original_lower_corner: &BlockPos,
-        negative_dir: BlockDirection,
-        axis: HorizontalAxis,
+        pos: BlockPos,
+        direction: BlockDirection,
     ) -> u32 {
-        let mut lower_corner;
-        for i in 0..=Self::MAX_WIDTH {
-            lower_corner = original_lower_corner.offset_dir(negative_dir.to_offset(), i as i32);
-            let (block, block_state) = world.get_block_and_state(&lower_corner);
-            if !Self::valid_state_inside_portal(block, block_state, axis) {
-                if &Self::FRAME_BLOCK != block {
-                    break;
+        for width in 0..=Self::MAX_WIDTH {
+            let column = pos.offset_dir(direction.to_offset(), width as i32);
+            if !Self::is_empty(world, &column) {
+                if Self::is_frame(world, &column) {
+                    return width;
                 }
-                return i;
+                break;
             }
-            let block = world.get_block(&lower_corner.down());
-            if &Self::FRAME_BLOCK != block {
+            if !Self::is_frame(world, &column.down()) {
                 break;
             }
         }
         0
     }
 
-    fn get_height(
+    fn calculate_height(
         world: &World,
-        lower_corner: &BlockPos,
-        negative_dir: BlockDirection,
+        lower_corner: BlockPos,
+        right_dir: BlockDirection,
         width: u32,
         found_portal_blocks: &mut u32,
-        axis: HorizontalAxis,
-    ) -> Option<u32> {
-        let height = Self::get_potential_height(
-            world,
-            lower_corner,
-            negative_dir,
-            width,
-            found_portal_blocks,
-            axis,
-        );
-        if !(Self::MIN_HEIGHT..=Self::MAX_HEIGHT).contains(&height)
-            || !Self::is_horizontal_frame_valid(world, lower_corner, negative_dir, width, height)
+    ) -> u32 {
+        let height =
+            Self::distance_until_top(world, lower_corner, right_dir, width, found_portal_blocks);
+        if (Self::MIN_HEIGHT..=Self::MAX_HEIGHT).contains(&height)
+            && Self::has_top_frame(world, lower_corner, right_dir, width, height)
         {
-            return None;
+            height
+        } else {
+            0
         }
-        Some(height)
     }
 
-    fn get_potential_height(
+    fn has_top_frame(
         world: &World,
-        lower_corner: &BlockPos,
-        negative_dir: BlockDirection,
+        lower_corner: BlockPos,
+        right_dir: BlockDirection,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        (0..width).all(|i| {
+            Self::is_frame(
+                world,
+                &lower_corner
+                    .offset_dir(BlockDirection::Up.to_offset(), height as i32)
+                    .offset_dir(right_dir.to_offset(), i as i32),
+            )
+        })
+    }
+
+    fn distance_until_top(
+        world: &World,
+        lower_corner: BlockPos,
+        right_dir: BlockDirection,
         width: u32,
         found_portal_blocks: &mut u32,
-        axis: HorizontalAxis,
     ) -> u32 {
-        for i in 0..Self::MAX_HEIGHT as i32 {
-            let mut pos = lower_corner
-                .offset_dir(BlockDirection::Up.to_offset(), i)
-                .offset_dir(negative_dir.to_offset(), -1);
-            if world.get_block(&pos) != &Self::FRAME_BLOCK {
-                return i as u32;
+        for height in 0..Self::MAX_HEIGHT {
+            let row = lower_corner.offset_dir(BlockDirection::Up.to_offset(), height as i32);
+            if !Self::is_frame(world, &row.offset_dir(right_dir.to_offset(), -1))
+                || !Self::is_frame(world, &row.offset_dir(right_dir.to_offset(), width as i32))
+            {
+                return height;
             }
 
-            pos = lower_corner
-                .offset_dir(BlockDirection::Up.to_offset(), i)
-                .offset_dir(negative_dir.to_offset(), width as i32);
-            if world.get_block(&pos) != &Self::FRAME_BLOCK {
-                return i as u32;
-            }
-
-            for j in 0..width {
-                pos = lower_corner
-                    .offset_dir(BlockDirection::Up.to_offset(), i)
-                    .offset_dir(negative_dir.to_offset(), j as i32);
-                let (block, block_state) = world.get_block_and_state(&pos);
-                if !Self::valid_state_inside_portal(block, block_state, axis) {
-                    return i as u32;
+            for i in 0..width {
+                let pos = row.offset_dir(right_dir.to_offset(), i as i32);
+                if !Self::is_empty(world, &pos) {
+                    return height;
                 }
-                if block == &Block::NETHER_PORTAL {
+                if world.get_block(&pos) == &Block::NETHER_PORTAL {
                     *found_portal_blocks += 1;
                 }
             }
         }
-        21
+        Self::MAX_HEIGHT
     }
 
-    fn is_horizontal_frame_valid(
-        world: &World,
-        lower_corner: &BlockPos,
-        dir: BlockDirection,
-        width: u32,
-        height: u32,
-    ) -> bool {
-        let mut pos;
-        for i in 0..width {
-            pos = lower_corner
-                .offset_dir(BlockDirection::Up.to_offset(), height as i32)
-                .offset_dir(dir.to_offset(), i as i32);
-            if &Self::FRAME_BLOCK != world.get_block(&pos) {
-                return false;
-            }
-        }
-        true
+    fn is_empty(world: &World, pos: &BlockPos) -> bool {
+        let (block, state) = world.get_block_and_state(pos);
+        state.is_air()
+            || block.has_tag(&tag::Block::MINECRAFT_FIRE)
+            || block == &Block::NETHER_PORTAL
     }
 
-    fn valid_state_inside_portal(block: &Block, state: &BlockState, axis: HorizontalAxis) -> bool {
-        if block == &Block::NETHER_PORTAL {
-            let props = NetherPortalLikeProperties::from_state_id(state.id);
-            props.axis == axis
-        } else {
-            state.is_air() || block.has_tag(&tag::Block::MINECRAFT_FIRE)
-        }
+    fn is_frame(world: &World, pos: &BlockPos) -> bool {
+        world
+            .get_block(pos)
+            .has_tag(&tag::Block::MINECRAFT_NETHER_PORTAL_FRAME)
+    }
+
+    #[must_use]
+    pub fn axis_at(world: &World, pos: &BlockPos) -> Option<HorizontalAxis> {
+        let (block, state) = world.get_block_and_state(pos);
+        (block == &Block::NETHER_PORTAL)
+            .then(|| NetherPortalLikeProperties::from_state_id(state.id).axis)
     }
 
     pub async fn search_for_portal(
         world: &Arc<World>,
         target_pos: BlockPos,
-    ) -> Option<PortalSearchResult> {
+        to_nether: bool,
+    ) -> Option<BlockPos> {
         tracing::debug!(
             "Searching for portal in {:?} around {:?}",
             world.dimension.minecraft_name,
             target_pos
         );
-        let min_y = world.min_y;
-        let max_y = min_y + world.dimension.height - 1;
-
-        let search_radius = if world.dimension.has_ceiling {
+        let search_radius = if to_nether {
             SEARCH_RADIUS_NETHER
         } else {
             SEARCH_RADIUS_OVERWORLD
@@ -541,184 +534,107 @@ impl NetherPortal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut best: Option<(PortalSearchResult, f64, i32)> = None;
-
-        for pos in portal_positions {
-            if pos.0.y < min_y || pos.0.y > max_y {
-                continue;
-            }
-
-            if !worldborder.contains_block(pos.0.x, pos.0.z) {
-                continue;
-            }
-
-            let (block, state) = world.get_block_and_state(&pos);
-            if block != &Block::NETHER_PORTAL {
-                continue;
-            }
-            let props = NetherPortalLikeProperties::from_state_id(state.id);
-            let axis = props.axis;
-
-            if let Some(portal) = Self::get_on_axis(world, &pos, axis)
-                && portal.was_already_valid()
-            {
-                // Use POI position for distance calculation (matches vanilla behavior)
-                let dist = f64::from(target_pos.0.squared_distance_to(pos.0.x, pos.0.y, pos.0.z));
-                let y = portal.lower_conor.0.y;
-
-                let is_better = match &best {
-                    None => true,
-                    Some((_, best_dist, best_y)) => {
-                        dist < *best_dist
-                            || ((dist - *best_dist).abs() < f64::EPSILON && y < *best_y)
-                    }
-                };
-
-                if is_better {
-                    best = Some((
-                        PortalSearchResult {
-                            lower_corner: portal.lower_conor,
-                            axis: portal.axis,
-                            width: portal.width,
-                            height: portal.height,
-                        },
-                        dist,
-                        y,
-                    ));
-                }
-            }
-        }
-
-        best.map(|(result, _, _)| result)
+        portal_positions
+            .into_iter()
+            .filter(|pos| worldborder.contains(f64::from(pos.0.x), f64::from(pos.0.z)))
+            .filter(|pos| world.get_block(pos) == &Block::NETHER_PORTAL)
+            .min_by_key(|pos| {
+                (
+                    target_pos.0.squared_distance_to(pos.0.x, pos.0.y, pos.0.z),
+                    pos.0.y,
+                )
+            })
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn find_safe_location(
         world: &Arc<World>,
-        target_pos: BlockPos,
+        origin: BlockPos,
         axis: HorizontalAxis,
-    ) -> Option<(BlockPos, HorizontalAxis, bool)> {
+    ) -> Option<(BlockPos, bool)> {
         tracing::debug!(
             "Finding safe location for portal in {:?} around {:?}",
             world.dimension.minecraft_name,
-            target_pos
+            origin
         );
         let min_y = world.min_y;
         let max_y = min_y + world.dimension.height - 1;
+        let max_placeable_y = max_y.min(min_y + world.dimension.logical_height - 1);
         let worldborder = world
             .worldborder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let top_y_limit = if world.dimension.has_ceiling {
-            (min_y + world.dimension.logical_height - 1).min(max_y)
-        } else {
-            max_y
-        };
-
-        let direction = if axis == HorizontalAxis::X {
+        let step = if axis == HorizontalAxis::X {
             BlockDirection::East
         } else {
-            BlockDirection::South // Fixed: positive Z direction
-        };
+            BlockDirection::South
+        }
+        .to_offset();
 
-        let mut ideal_pos: Option<(BlockPos, HorizontalAxis, f64)> = None;
-        let mut acceptable_pos: Option<(BlockPos, HorizontalAxis, f64)> = None;
+        let mut closest_full: Option<(BlockPos, i32)> = None;
+        let mut closest_partial: Option<(BlockPos, i32)> = None;
 
-        for offset_x in -32..=32 {
-            for offset_z in -32..=32 {
-                let check_x = target_pos.0.x + offset_x;
-                let check_z = target_pos.0.z + offset_z;
+        for (x, z) in spiral_around(origin, PORTAL_CREATE_RADIUS) {
+            if !worldborder.contains(f64::from(x), f64::from(z))
+                || !worldborder.contains(f64::from(x + step.x), f64::from(z + step.z))
+            {
+                continue;
+            }
 
-                if !worldborder.contains_block(check_x, check_z) {
-                    continue;
-                }
+            let height = (world.get_heightmap_height(ChunkHeightmapType::MotionBlocking, x, z) + 1)
+                .min(max_placeable_y);
 
-                let offset_pos = BlockPos(Vector3::new(check_x, 0, check_z))
-                    .offset_dir(direction.to_offset(), 1);
-                if !worldborder.contains_block(offset_pos.0.x, offset_pos.0.z) {
-                    continue;
-                }
-
-                let heightmap_y = world.get_heightmap_height(
-                    ChunkHeightmapType::MotionBlocking,
-                    check_x,
-                    check_z,
-                );
-                let start_y = heightmap_y.min(top_y_limit);
-
-                let mut y = start_y;
-                while y >= min_y {
-                    let pos = BlockPos(Vector3::new(check_x, y, check_z));
-                    let state = world.get_block_state(&pos);
-
-                    if Self::is_valid_portal_air(state) {
-                        let mut bottom_y = y;
-                        while bottom_y > min_y {
-                            let below = BlockPos(Vector3::new(check_x, bottom_y - 1, check_z));
-                            let below_state = world.get_block_state(&below);
-                            if !Self::is_valid_portal_air(below_state) {
-                                break;
-                            }
-                            bottom_y -= 1;
-                        }
-
-                        let air_height = y - bottom_y;
-                        if air_height >= 3 && bottom_y + 4 <= top_y_limit {
-                            let floor_pos = BlockPos(Vector3::new(check_x, bottom_y, check_z));
-
-                            for check_axis in [HorizontalAxis::X, HorizontalAxis::Z] {
-                                if Self::is_valid_portal_pos(world, floor_pos, check_axis, 0) {
-                                    let dist = f64::from(target_pos.0.squared_distance_to(
-                                        floor_pos.0.x,
-                                        floor_pos.0.y,
-                                        floor_pos.0.z,
-                                    ));
-
-                                    let is_ideal =
-                                        Self::is_valid_portal_pos(world, floor_pos, check_axis, -1)
-                                            && Self::is_valid_portal_pos(
-                                                world, floor_pos, check_axis, 1,
-                                            );
-
-                                    if is_ideal {
-                                        if ideal_pos.as_ref().is_none_or(|p| dist < p.2) {
-                                            ideal_pos = Some((floor_pos, check_axis, dist));
-                                        }
-                                    } else if ideal_pos.is_none()
-                                        && acceptable_pos.as_ref().is_none_or(|p| dist < p.2)
-                                    {
-                                        acceptable_pos = Some((floor_pos, check_axis, dist));
-                                    }
-                                }
-                            }
-                        }
-                        y = bottom_y - 1;
-                    } else {
+            let mut y = height;
+            while y >= min_y {
+                if Self::is_valid_portal_air(world.get_block_state(&BlockPos::new(x, y, z))) {
+                    let first_empty_y = y;
+                    while y > min_y
+                        && Self::is_valid_portal_air(world.get_block_state(&BlockPos::new(
+                            x,
+                            y - 1,
+                            z,
+                        )))
+                    {
                         y -= 1;
                     }
+
+                    let delta_y = first_empty_y - y;
+                    if y + 4 <= max_placeable_y && (delta_y <= 0 || delta_y >= 3) {
+                        let pos = BlockPos::new(x, y, z);
+                        if Self::is_valid_portal_pos(world, pos, axis, 0) {
+                            let distance = origin.0.squared_distance_to(x, y, z);
+                            if closest_full.is_none_or(|(_, closest)| closest > distance)
+                                && Self::is_valid_portal_pos(world, pos, axis, -1)
+                                && Self::is_valid_portal_pos(world, pos, axis, 1)
+                            {
+                                closest_full = Some((pos, distance));
+                            }
+
+                            if closest_full.is_none()
+                                && closest_partial.is_none_or(|(_, closest)| closest > distance)
+                            {
+                                closest_partial = Some((pos, distance));
+                            }
+                        }
+                    }
                 }
+                y -= 1;
             }
         }
 
-        if let Some((pos, result_axis, _)) = ideal_pos {
-            return Some((pos, result_axis, false));
-        }
-        if let Some((pos, result_axis, _)) = acceptable_pos {
-            return Some((pos, result_axis, false));
+        if let Some((pos, _)) = closest_full.or(closest_partial) {
+            return Some((pos, false));
         }
 
-        // Vanilla: clamp between max(bottomY, 70) and topYLimit - 9
-        let fallback_y = target_pos.0.y.clamp(min_y.max(70), top_y_limit - 9);
-        let fallback_pos = BlockPos(Vector3::new(
-            target_pos.0.x - direction.to_offset().x,
-            fallback_y,
-            target_pos.0.z - direction.to_offset().z,
-        ));
-        let clamped_pos = worldborder.clamp_block(fallback_pos.0.x, fallback_pos.0.z);
+        let min_start_y = (min_y + 1).max(70);
+        let max_start_y = max_placeable_y - 9;
+        if max_start_y < min_start_y {
+            return None;
+        }
+
+        let (x, z) = worldborder.clamp_block(origin.0.x - step.x, origin.0.z - step.z);
         Some((
-            BlockPos(Vector3::new(clamped_pos.0, fallback_y, clamped_pos.1)),
-            axis,
+            BlockPos::new(x, origin.0.y.clamp(min_start_y, max_start_y), z),
             true,
         ))
     }
@@ -754,7 +670,7 @@ impl NetherPortal {
                 let state = world.get_block_state(&pos);
 
                 if height < 0 {
-                    if !state.is_solid_block() {
+                    if !state.is_solid() {
                         return false;
                     }
                 } else if !Self::is_valid_portal_air(state) {
@@ -843,6 +759,30 @@ impl NetherPortal {
             }
         }
     }
+}
+
+fn spiral_around(center: BlockPos, radius: i32) -> impl Iterator<Item = (i32, i32)> {
+    const DIRECTIONS: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+    let legs = 4 * radius;
+    let (mut x, mut z) = (center.0.x, center.0.z + 1);
+    let mut leg = -1;
+    let mut leg_size = 0;
+    let mut leg_index = 0;
+    std::iter::from_fn(move || {
+        let (dx, dz) = DIRECTIONS[((leg + 4) % 4) as usize];
+        x += dx;
+        z += dz;
+        if leg_index >= leg_size {
+            if leg >= legs {
+                return None;
+            }
+            leg += 1;
+            leg_index = 0;
+            leg_size = leg / 2 + 1;
+        }
+        leg_index += 1;
+        Some((x, z))
+    })
 }
 
 #[cfg(test)]
@@ -972,5 +912,11 @@ mod tests {
             x_portal.calculate_teleport_yaw(45.0, Some(HorizontalAxis::Z)),
             -45.0
         );
+    }
+
+    #[test]
+    fn max_rectangle_prefers_the_largest_area() {
+        assert_eq!(max_rectangle_location(&[1, 3, 2]), ((1, 2), 2));
+        assert_eq!(max_rectangle_location(&[3, 1, 1, 1]), ((0, 3), 1));
     }
 }

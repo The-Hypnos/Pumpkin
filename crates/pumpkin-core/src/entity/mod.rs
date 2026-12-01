@@ -10,7 +10,7 @@ use crate::{
     server::Server,
     world::{
         World,
-        portal::{NetherPortal, PortalProcessor, PortalType, SourcePortalInfo},
+        portal::{PortalProcessor, PortalType},
     },
 };
 use arc_swap::ArcSwap;
@@ -1059,6 +1059,27 @@ pub trait EntityBase: Send + Sync + std::any::Any {
 
     fn is_passenger(&self) -> bool {
         self.get_entity().has_vehicle()
+    }
+
+    fn can_use_portal(&self, ignore_passenger: bool) -> bool {
+        (ignore_passenger || !self.is_passenger())
+            && self
+                .get_living_entity()
+                .map_or_else(|| self.get_entity().is_alive(), LivingEntity::is_alive)
+    }
+
+    fn get_dimension_changing_delay(&self) -> u32 {
+        if self.get_projectile_owner().is_some() {
+            return 2;
+        }
+        let first_passenger_is_player = self
+            .get_entity()
+            .passengers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .is_some_and(|passenger| passenger.get_player().is_some());
+        if first_passenger_is_player { 10 } else { 300 }
     }
 
     fn is_vehicle(&self) -> bool {
@@ -2428,14 +2449,6 @@ impl Entity {
         self.yaw.store(yaw);
     }
 
-    fn default_portal_cooldown(&self) -> u32 {
-        if self.entity_type == &EntityType::PLAYER {
-            10
-        } else {
-            300
-        }
-    }
-
     #[must_use]
     pub fn root_vehicle_id(&self) -> i32 {
         let mut id = self.entity_id;
@@ -3743,14 +3756,18 @@ impl Entity {
         };
         let mut should_remove = false;
         if let Some(portal_processor) = manager_guard.as_mut() {
-            if portal_processor.process_portal_teleportation(&self.world.load(), caller, true) {
+            if portal_processor.process_portal_teleportation(
+                &self.world.load(),
+                caller,
+                caller.can_use_portal(false),
+            ) {
                 self.portal_cooldown
-                    .store(self.default_portal_cooldown(), Ordering::Relaxed);
+                    .store(caller.get_dimension_changing_delay(), Ordering::Relaxed);
 
                 let world_clone = self.world.load_full();
                 let portal_type = portal_processor.portal_type;
                 let dest_world_opt = portal_processor.destination_world.clone();
-                let src_portal = portal_processor.source_portal.clone();
+                let entry_pos = portal_processor.entry_position;
                 let entity_id = self.entity_id;
                 let yaw = self.yaw.load();
 
@@ -3764,7 +3781,7 @@ impl Entity {
                                 &world_clone,
                                 dest_world_opt,
                                 entity_arc.as_ref(),
-                                src_portal.as_ref(),
+                                entry_pos,
                             )
                             .await;
 
@@ -3812,10 +3829,9 @@ impl Entity {
         for passenger in passengers {
             let passenger_entity = passenger.get_entity();
             let passenger_yaw = yaw_delta.map(|delta| passenger_entity.yaw.load() + delta);
-            passenger_entity.portal_cooldown.store(
-                passenger_entity.default_portal_cooldown(),
-                Ordering::Relaxed,
-            );
+            passenger_entity
+                .portal_cooldown
+                .store(passenger.get_dimension_changing_delay(), Ordering::Relaxed);
 
             // Get nested passengers before teleporting
             let nested_passengers = passenger_entity
@@ -3834,7 +3850,7 @@ impl Entity {
         }
     }
 
-    pub fn try_use_portal(&self, portal_world: Arc<World>, pos: BlockPos) {
+    pub fn try_use_portal(&self, caller: &dyn EntityBase, portal_world: Arc<World>, pos: BlockPos) {
         let mut portal_event =
             crate::plugin::api::events::entity::entity_portal::EntityPortalEvent::new(
                 self.entity_id,
@@ -3847,14 +3863,13 @@ impl Entity {
             return;
         }
 
-        // Passengers don't teleport independently - they wait for their vehicle
-        if self.has_vehicle() {
+        if !caller.can_use_portal(false) {
             return;
         }
 
         if self.portal_cooldown.load(Ordering::Relaxed) > 0 {
             self.portal_cooldown
-                .store(self.default_portal_cooldown(), Ordering::Relaxed);
+                .store(caller.get_dimension_changing_delay(), Ordering::Relaxed);
             return;
         }
 
@@ -3868,60 +3883,26 @@ impl Entity {
             return;
         }
 
+        let portal_type = if portal_world.dimension == Dimension::THE_END
+            || self.world.load().dimension == Dimension::THE_END
+        {
+            PortalType::End
+        } else {
+            PortalType::Nether
+        };
+
         let mut manager = self
             .portal_manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let world = self.world.load();
-        if manager.is_none() {
-            let portal_type = if portal_world.dimension == Dimension::THE_END
-                || self.world.load().dimension == Dimension::THE_END
-            {
-                PortalType::End
-            } else {
-                PortalType::Nether
-            };
-
-            let mut new_manager = PortalProcessor::new(portal_type, pos, portal_world);
-
-            let (block, state) = world.get_block_and_state(&pos);
-            let source_axis = (block == &pumpkin_data::Block::NETHER_PORTAL).then(|| {
-                let props = <pumpkin_data::block_properties::NetherPortalLikeProperties as pumpkin_data::block_properties::BlockProperties>::from_state_id(state.id, block);
-                props.axis
-            });
-
-            if let Some(axis) = source_axis
-                && let Some(portal) = NetherPortal::get_on_axis(&world, &pos, axis)
-                && portal.was_already_valid()
-            {
-                new_manager.set_source_portal(SourcePortalInfo {
-                    lower_corner: portal.lower_corner(),
-                    axis: portal.axis(),
-                    width: portal.width(),
-                    height: portal.height(),
-                });
-            }
-
-            *manager = Some(new_manager);
-        } else if let Some(manager) = manager.as_mut() {
-            manager.entry_position = pos;
-            manager.inside_portal_this_tick = true;
-            if manager.source_portal.is_none() {
-                let (block, state) = world.get_block_and_state(&pos);
-                if block == &pumpkin_data::Block::NETHER_PORTAL {
-                    let props = <pumpkin_data::block_properties::NetherPortalLikeProperties as pumpkin_data::block_properties::BlockProperties>::from_state_id(state.id, block);
-                    if let Some(portal) = NetherPortal::get_on_axis(&world, &pos, props.axis)
-                        && portal.was_already_valid()
-                    {
-                        manager.set_source_portal(SourcePortalInfo {
-                            lower_corner: portal.lower_corner(),
-                            axis: portal.axis(),
-                            width: portal.width(),
-                            height: portal.height(),
-                        });
-                    }
+        match manager.as_mut() {
+            Some(manager) if manager.portal_type == portal_type => {
+                if !manager.inside_portal_this_tick {
+                    manager.entry_position = pos;
+                    manager.inside_portal_this_tick = true;
                 }
             }
+            _ => *manager = Some(PortalProcessor::new(portal_type, pos, portal_world)),
         }
     }
 

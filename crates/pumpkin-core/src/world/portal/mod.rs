@@ -17,25 +17,6 @@ pub mod poi;
 pub use nether::{NetherPortal, PortalSearchResult};
 pub use poi::PortalPoiStorage;
 
-#[derive(Clone)]
-pub struct SourcePortalInfo {
-    pub lower_corner: BlockPos,
-    pub axis: HorizontalAxis,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl From<&PortalSearchResult> for SourcePortalInfo {
-    fn from(result: &PortalSearchResult) -> Self {
-        Self {
-            lower_corner: result.lower_corner,
-            axis: result.axis,
-            width: result.width,
-            height: result.height,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PortalType {
     Nether,
@@ -50,21 +31,20 @@ impl PortalType {
     ) -> u32 {
         match self {
             Self::End => 0,
-            Self::Nether => {
-                let entity_type = entity.get_entity().entity_type;
+            Self::Nether => entity.get_player().map_or(0, |player| {
+                let invulnerable = player
+                    .abilities
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .invulnerable;
                 let level_info = current_world.level_info.load();
-                match entity_type.id {
-                    id if id == pumpkin_data::entity::EntityType::PLAYER.id => (current_world
-                        .get_player_by_id(entity.get_entity().entity_id))
-                    .map_or(80, |player| match player.gamemode.load() {
-                        pumpkin_util::GameMode::Creative => {
-                            level_info.game_rules.players_nether_portal_creative_delay as u32
-                        }
-                        _ => level_info.game_rules.players_nether_portal_default_delay as u32,
-                    }),
-                    _ => 0,
-                }
-            }
+                let delay = if invulnerable {
+                    level_info.game_rules.players_nether_portal_creative_delay
+                } else {
+                    level_info.game_rules.players_nether_portal_default_delay
+                };
+                delay.clamp(0, i64::from(u32::MAX)) as u32
+            }),
         }
     }
 
@@ -74,7 +54,7 @@ impl PortalType {
         current_level: &World,
         dest_world: Arc<World>,
         caller: &dyn crate::entity::EntityBase,
-        source_portal: Option<&SourcePortalInfo>,
+        entry_pos: BlockPos,
     ) -> Option<TeleportTransition> {
         match self {
             Self::End => {
@@ -195,65 +175,80 @@ impl PortalType {
 
                 let approximate_exit_pos =
                     BlockPos::new(clamped_x, pos.y.floor() as i32, clamped_z);
-                let source_portal_axis = source_portal.map_or(HorizontalAxis::X, |p| p.axis);
+                let to_nether = dest_world.dimension == Dimension::THE_NETHER;
 
-                let mut exit_portal =
-                    NetherPortal::search_for_portal(&dest_world, approximate_exit_pos).await;
+                let exit_portal = if let Some(portal_pos) =
+                    NetherPortal::search_for_portal(&dest_world, approximate_exit_pos, to_nether)
+                        .await
+                {
+                    let axis = NetherPortal::axis_at(&dest_world, &portal_pos)
+                        .unwrap_or(HorizontalAxis::X);
+                    PortalSearchResult::largest_around(&dest_world, portal_pos, axis)
+                } else {
+                    if caller.is_spectator() {
+                        return None;
+                    }
 
-                if exit_portal.is_none() {
-                    let center_chunk =
-                        Vector2::new(approximate_exit_pos.0.x >> 4, approximate_exit_pos.0.z >> 4);
-                    for dx in -1..=1 {
-                        for dz in -1..=1 {
-                            let chunk_pos = Vector2::new(center_chunk.x + dx, center_chunk.y + dz);
-                            dest_world.level.get_or_fetch_chunk(chunk_pos, |_| ()).await;
+                    let source_portal_axis = NetherPortal::axis_at(current_level, &entry_pos)
+                        .unwrap_or(HorizontalAxis::X);
+                    let reach = nether::PORTAL_CREATE_BLOCK_REACH;
+                    let (x, z) = (approximate_exit_pos.0.x, approximate_exit_pos.0.z);
+                    for chunk_x in (x - reach) >> 4..=(x + reach) >> 4 {
+                        for chunk_z in (z - reach) >> 4..=(z + reach) >> 4 {
+                            dest_world
+                                .level
+                                .get_or_fetch_chunk(Vector2::new(chunk_x, chunk_z), |_| ())
+                                .await;
                         }
                     }
 
-                    if let Some((build_pos, axis, is_fallback)) = NetherPortal::find_safe_location(
+                    let Some((build_pos, is_fallback)) = NetherPortal::find_safe_location(
                         &dest_world,
                         approximate_exit_pos,
                         source_portal_axis,
-                    ) {
-                        NetherPortal::build_portal_frame(&dest_world, build_pos, axis, is_fallback);
-                        exit_portal = Some(PortalSearchResult {
-                            lower_corner: build_pos,
-                            axis,
-                            width: 2,
-                            height: 3,
-                        });
-                    }
-                }
-
-                let (final_pos, yaw) = exit_portal.map_or_else(
-                    || (approximate_exit_pos.0.to_f64(), None),
-                    |exit_portal| {
-                        let relative_offset = source_portal.map_or_else(
-                            || Vector3::new(0.5, 0.0, 0.0),
-                            |source| {
-                                let source_result = PortalSearchResult {
-                                    lower_corner: source.lower_corner,
-                                    axis: source.axis,
-                                    width: source.width,
-                                    height: source.height,
-                                };
-                                source_result.entity_pos_in_portal(pos, &dimensions)
-                            },
+                    ) else {
+                        tracing::error!(
+                            "Unable to create a portal, likely target out of worldborder"
                         );
-                        let target_pos =
-                            exit_portal.calculate_exit_position(relative_offset, &dimensions);
-                        let collision_free_pos =
-                            exit_portal.find_open_position(&dest_world, target_pos, &dimensions);
-                        let yaw = exit_portal
-                            .calculate_teleport_yaw(current_yaw, source_portal.map(|p| p.axis));
-                        (collision_free_pos, Some(yaw))
-                    },
+                        return None;
+                    };
+                    NetherPortal::build_portal_frame(
+                        &dest_world,
+                        build_pos,
+                        source_portal_axis,
+                        is_fallback,
+                    );
+                    PortalSearchResult {
+                        lower_corner: build_pos,
+                        axis: source_portal_axis,
+                        width: 2,
+                        height: 3,
+                    }
+                };
+
+                let (portal_axis, relative_offset) =
+                    NetherPortal::axis_at(current_level, &entry_pos).map_or_else(
+                        || (HorizontalAxis::X, Vector3::new(0.5, 0.0, 0.0)),
+                        |axis| {
+                            let entry_portal =
+                                PortalSearchResult::largest_around(current_level, entry_pos, axis);
+                            (axis, entry_portal.entity_pos_in_portal(pos, &dimensions))
+                        },
+                    );
+
+                let target_pos = exit_portal.calculate_exit_position(relative_offset, &dimensions);
+                let position = PortalSearchResult::find_collision_free_position(
+                    &dest_world,
+                    target_pos,
+                    caller,
+                    &dimensions,
                 );
+                let yaw = exit_portal.calculate_teleport_yaw(current_yaw, Some(portal_axis));
 
                 Some(TeleportTransition {
                     new_world: dest_world,
-                    position: final_pos,
-                    yaw,
+                    position,
+                    yaw: Some(yaw),
                     pitch: None,
                 })
             }
@@ -274,7 +269,6 @@ pub struct PortalProcessor {
     pub portal_time: u32,
     pub inside_portal_this_tick: bool,
     pub destination_world: Arc<World>,
-    pub source_portal: Option<SourcePortalInfo>,
 }
 
 impl PortalProcessor {
@@ -289,12 +283,7 @@ impl PortalProcessor {
             portal_time: 0,
             inside_portal_this_tick: true,
             destination_world,
-            source_portal: None,
         }
-    }
-
-    pub const fn set_source_portal(&mut self, info: SourcePortalInfo) {
-        self.source_portal = Some(info);
     }
 
     pub fn process_portal_teleportation(
@@ -303,21 +292,22 @@ impl PortalProcessor {
         entity: &dyn crate::entity::EntityBase,
         allowed_to_teleport: bool,
     ) -> bool {
-        if self.inside_portal_this_tick {
-            self.inside_portal_this_tick = false;
-            if allowed_to_teleport {
-                self.portal_time += 1;
-                let transition_time = self
-                    .portal_type
-                    .get_portal_transition_time(current_world, entity);
-                self.portal_time >= transition_time
-            } else {
-                false
-            }
-        } else {
+        if !self.inside_portal_this_tick {
             self.decay_tick();
-            false
+            return false;
         }
+
+        self.inside_portal_this_tick = false;
+        if !allowed_to_teleport {
+            return false;
+        }
+
+        let portal_time = self.portal_time;
+        self.portal_time += 1;
+        portal_time
+            >= self
+                .portal_type
+                .get_portal_transition_time(current_world, entity)
     }
 
     pub const fn decay_tick(&mut self) {
