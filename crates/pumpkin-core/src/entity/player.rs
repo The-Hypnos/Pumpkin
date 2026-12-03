@@ -743,6 +743,7 @@ pub struct Player {
     pub fishing_bobber: AtomicI32,
     pub bedrock_skin: arc_swap::ArcSwap<pumpkin_protocol::bedrock::client::Skin>,
     pub seen_credits: AtomicBool,
+    pub end_credits_state: AtomicU8,
     pub warden_spawn_tracker: std::sync::Mutex<WardenSpawnTracker>,
     pub score: AtomicI32,
     pub spawn_extra_particles_on_fall: AtomicBool,
@@ -1087,6 +1088,7 @@ impl Player {
             fishing_bobber: AtomicI32::new(-1),
             bedrock_skin: ArcSwap::new(Arc::new(bedrock_skin)),
             seen_credits: AtomicBool::new(false),
+            end_credits_state: AtomicU8::new(Self::END_CREDITS_NONE),
             warden_spawn_tracker: std::sync::Mutex::new(WardenSpawnTracker::default()),
             score: AtomicI32::new(0),
             spawn_extra_particles_on_fall: AtomicBool::new(false),
@@ -2348,7 +2350,10 @@ impl Player {
     /// # Note
     /// This function does NOT send any packets. The caller is responsible for
     /// sending `NoRespawnBlockAvailable` if this returns `None`.
-    pub async fn calculate_respawn_point(&self) -> Option<CalculatedRespawnPoint> {
+    pub async fn calculate_respawn_point(
+        &self,
+        consume_spawn_block: bool,
+    ) -> Option<CalculatedRespawnPoint> {
         type BedProperties = pumpkin_data::block_properties::WhiteBedLikeProperties;
         type AnchorProperties = pumpkin_data::block_properties::RespawnAnchorLikeProperties;
 
@@ -2445,14 +2450,16 @@ impl Player {
             // Try positions around the anchor
             if let Some(spawn_pos) = Self::find_anchor_spawn_position(&world, pos) {
                 // Decrement charges after successful respawn position found
-                let new_charges = charges - 1;
-                let mut new_props = anchor_props;
-                new_props.charges = new_charges;
-                world.set_block_state(
-                    pos,
-                    new_props.to_state_id(block),
-                    pumpkin_world::world::BlockFlags::NOTIFY_ALL,
-                );
+                if consume_spawn_block {
+                    let new_charges = charges - 1;
+                    let mut new_props = anchor_props;
+                    new_props.charges = new_charges;
+                    world.set_block_state(
+                        pos,
+                        new_props.to_state_id(block),
+                        pumpkin_world::world::BlockFlags::NOTIFY_ALL,
+                    );
+                }
 
                 return Some(CalculatedRespawnPoint {
                     position: spawn_pos,
@@ -3213,6 +3220,120 @@ impl Player {
     ) {
         let packet = CGameEvent::new(event, value);
         self.try_send_client_packet(&packet);
+    }
+
+    pub const END_CREDITS_NONE: u8 = 0;
+    pub const END_CREDITS_SHOWING: u8 = 1;
+    pub const END_CREDITS_LEAVING: u8 = 2;
+
+    pub fn show_end_credits(&self) {
+        if self
+            .end_credits_state
+            .compare_exchange(
+                Self::END_CREDITS_NONE,
+                Self::END_CREDITS_SHOWING,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            self.client.try_enqueue_packet_editioned(
+                &CGameEvent::new(GameEvent::WinGame, 0.0),
+                &pumpkin_protocol::bedrock::client::CShowCredits {
+                    player_runtime_id: (self.entity_id() as u64).into(),
+                    credits_state: 0.into(),
+                },
+            );
+            self.seen_credits.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn finish_end_credits(self: &Arc<Self>) -> bool {
+        if self.living_entity.health.load() <= 0.0 {
+            self.end_credits_state
+                .store(Self::END_CREDITS_NONE, Ordering::Relaxed);
+            return false;
+        }
+        if let Err(state) = self.end_credits_state.compare_exchange(
+            Self::END_CREDITS_SHOWING,
+            Self::END_CREDITS_LEAVING,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            return state == Self::END_CREDITS_LEAVING;
+        }
+        let Some(server) = self.world().server.upgrade() else {
+            self.end_credits_state
+                .store(Self::END_CREDITS_NONE, Ordering::Relaxed);
+            return true;
+        };
+        let overworld = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let player = self.clone();
+        server.spawn_task(async move {
+            let transition = player.end_exit_transition(overworld, true).await;
+            if Arc::ptr_eq(&transition.new_world, &player.world()) {
+                player.teleport(
+                    transition.position,
+                    transition.yaw,
+                    transition.pitch,
+                    transition.new_world,
+                );
+            } else {
+                player
+                    .teleport_world(
+                        transition.new_world,
+                        transition.position,
+                        transition.yaw,
+                        transition.pitch,
+                    )
+                    .await;
+            }
+            player
+                .end_credits_state
+                .store(Self::END_CREDITS_NONE, Ordering::Relaxed);
+        });
+        true
+    }
+
+    pub async fn end_exit_transition(
+        &self,
+        overworld: Arc<World>,
+        clear_missing_respawn: bool,
+    ) -> crate::world::portal::TeleportTransition {
+        if let Some(respawn) = self.calculate_respawn_point(false).await {
+            let new_world = overworld.server.upgrade().map_or(overworld, |server| {
+                server.get_world_from_dimension(&respawn.dimension)
+            });
+            return crate::world::portal::TeleportTransition {
+                new_world,
+                position: respawn.position,
+                yaw: Some(respawn.yaw),
+                pitch: Some(respawn.pitch),
+            };
+        }
+        {
+            let mut respawn_point = self
+                .respawn_point
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if respawn_point.is_some() {
+                self.send_game_event(GameEvent::NoRespawnBlockAvailable, 0.0);
+                if clear_missing_respawn {
+                    *respawn_point = None;
+                }
+            }
+        }
+        let (yaw, pitch) = {
+            let info = overworld.level_info.load();
+            (info.spawn_yaw, info.spawn_pitch)
+        };
+        let position = overworld.adjusted_spawn_position().await;
+        crate::world::portal::TeleportTransition {
+            new_world: overworld,
+            position,
+            yaw: Some(yaw),
+            pitch: Some(pitch),
+        }
     }
 
     /// Sends custom server links to the player (displayed in the client Esc pause menu).

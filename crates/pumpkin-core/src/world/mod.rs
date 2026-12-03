@@ -4771,6 +4771,26 @@ impl World {
         }
     }
 
+    pub async fn adjusted_spawn_position(&self) -> Vector3<f64> {
+        let (spawn_x, spawn_y, spawn_z) = {
+            let info = self.level_info.load();
+            (info.spawn_x, info.spawn_y, info.spawn_z)
+        };
+        let chunk_pos = Vector2::new(spawn_x >> 4, spawn_z >> 4);
+        self.level.get_or_fetch_chunk(chunk_pos, |_| ()).await;
+        let top = self.get_top_block(Vector2::new(spawn_x, spawn_z));
+        let pos_y = if top > self.dimension.min_y {
+            top + 1
+        } else {
+            spawn_y
+        };
+        Vector3::new(
+            f64::from(spawn_x) + 0.5,
+            f64::from(pos_y),
+            f64::from(spawn_z) + 0.5,
+        )
+    }
+
     #[allow(clippy::too_many_lines)]
     pub async fn respawn_player(self: &Arc<Self>, player: &Arc<Player>, alive: bool) {
         let last_death_location = player
@@ -4788,12 +4808,9 @@ impl World {
         );
 
         // Copy spawn info from default world level_info to avoid holding lock across await
-        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch, keep_inventory) = {
+        let (spawn_yaw, spawn_pitch, keep_inventory) = {
             let info = default_world.level_info.load();
             (
-                info.spawn_x,
-                info.spawn_y,
-                info.spawn_z,
                 info.spawn_yaw,
                 info.spawn_pitch,
                 info.game_rules.keep_inventory,
@@ -4802,7 +4819,7 @@ impl World {
 
         // Get respawn position and dimension
         let (position, yaw, pitch, respawn_dimension) = if let Some(respawn) =
-            player.calculate_respawn_point().await
+            player.calculate_respawn_point(true).await
         {
             (
                 respawn.position,
@@ -4835,24 +4852,8 @@ impl World {
             // FIXME: This spawn position calculation is incorrect. Should use vanilla's
             // proper spawn position calculation (see #1381). The y-level calculation
             // needs to account for spawn radius and find a safe spawn position.
-            let chunk_pos = Vector2::new(spawn_x >> 4, spawn_z >> 4);
-            default_world
-                .level
-                .get_or_fetch_chunk(chunk_pos, |_| ())
-                .await;
-            let top = default_world.get_top_block(Vector2::new(spawn_x, spawn_z));
-            let pos_y = if top > default_world.dimension.min_y {
-                top + 1
-            } else {
-                spawn_y
-            };
-
             (
-                Vector3::new(
-                    f64::from(spawn_x) + 0.5,
-                    f64::from(pos_y),
-                    f64::from(spawn_z) + 0.5,
-                ),
+                default_world.adjusted_spawn_position().await,
                 spawn_yaw,
                 spawn_pitch,
                 default_world.dimension.clone(),
