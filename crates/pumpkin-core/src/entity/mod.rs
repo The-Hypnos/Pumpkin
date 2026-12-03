@@ -3833,9 +3833,6 @@ impl Entity {
         for passenger in passengers {
             let passenger_entity = passenger.get_entity();
             let passenger_yaw = yaw_delta.map(|delta| passenger_entity.yaw.load() + delta);
-            passenger_entity
-                .portal_cooldown
-                .store(passenger.get_dimension_changing_delay(), Ordering::Relaxed);
 
             // Get nested passengers before teleporting
             let nested_passengers = passenger_entity
@@ -3854,7 +3851,13 @@ impl Entity {
         }
     }
 
-    pub fn try_use_portal(&self, caller: &dyn EntityBase, portal_world: Arc<World>, pos: BlockPos) {
+    pub fn try_use_portal(
+        &self,
+        caller: &dyn EntityBase,
+        portal_type: PortalType,
+        portal_world: Arc<World>,
+        pos: BlockPos,
+    ) {
         let mut portal_event =
             crate::plugin::api::events::entity::entity_portal::EntityPortalEvent::new(
                 self.entity_id,
@@ -3886,14 +3889,6 @@ impl Entity {
         {
             return;
         }
-
-        let portal_type = if portal_world.dimension == Dimension::THE_END
-            || self.world.load().dimension == Dimension::THE_END
-        {
-            PortalType::End
-        } else {
-            PortalType::Nether
-        };
 
         let mut manager = self
             .portal_manager
