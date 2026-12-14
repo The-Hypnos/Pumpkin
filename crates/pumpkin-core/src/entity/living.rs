@@ -1282,10 +1282,13 @@ impl LivingEntity {
             .get_data_component::<pumpkin_data::data_component_impl::UseEffectsImpl>()
             .is_none_or(|u| u.interact_vibrations)
         {
-            self.entity
-                .world
-                .load()
-                .emit_game_event(event.name(), self.entity.pos.load());
+            let world = self.entity.world.load();
+            let source = world.get_entity_by_id(self.entity.entity_id);
+            world.emit_game_event_with_context(
+                event.name(),
+                self.entity.pos.load(),
+                &crate::world::game_event::GameEventContext::new(source.as_deref(), None),
+            );
         }
     }
 
